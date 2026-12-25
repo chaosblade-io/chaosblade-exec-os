@@ -4,13 +4,15 @@ import (
 	"context"
 	"flag"
 	"fmt"
-	"github.com/chaosblade-io/chaosblade-spec-go/log"
 	"os"
+	"strings"
 
 	"github.com/chaosblade-io/chaosblade-spec-go/channel"
+	"github.com/chaosblade-io/chaosblade-spec-go/log"
 	"github.com/chaosblade-io/chaosblade-spec-go/spec"
 	"github.com/chaosblade-io/chaosblade-spec-go/util"
 
+	"github.com/chaosblade-io/chaosblade-exec-os/exec/disk"
 	"github.com/chaosblade-io/chaosblade-exec-os/exec/model"
 )
 
@@ -64,6 +66,11 @@ func init() {
 
 func main() {
 	args := os.Args
+	if len(args) == 6 && args[1] == disk.MaintainMode {
+		util.InitLog(util.Bin)
+		disk.MaintainFill(context.Background(), args[2], args[3], args[4], args[5] == spec.True)
+		return
+	}
 	if len(args) < 4 {
 		exitAndPrint(spec.ReturnFail(spec.OsCmdExecFailed, fmt.Sprintf("invalid parameter, %v", args)), 0)
 	} else {
@@ -143,13 +150,33 @@ func main() {
 					ctx = context.WithValue(ctx, model.NsNetFlag.Name, spec.True)
 				}
 
-				executor.SetChannel(channel.NewNSExecChannel())
+				nsChannel := channel.NewNSExecChannel()
+				if _, ok := executor.(*disk.FillActionExecutor); ok {
+					exitAndPrint(runDiskFillInNamespace(ctx, mode, expModel.ActionFlags, nsChannel), 0)
+				}
+				executor.SetChannel(nsChannel)
 			} else {
 				executor.SetChannel(channel.NewLocalChannel())
 			}
 			exitAndPrint(executor.Exec(uid, ctx, expModel), 0)
 		}
 	}
+}
+
+// 让文件创建、容量读取、维护和销毁都在同一个目标命名空间执行。
+func runDiskFillInNamespace(ctx context.Context, mode string, flags map[string]string, cl spec.Channel) *spec.Response {
+	self, err := os.Executable()
+	if err != nil {
+		return spec.ReturnFail(spec.OsCmdExecFailed, err.Error())
+	}
+	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'" }
+	args := []string{quote(mode), "disk", "fill", "--channel=local"}
+	for _, name := range []string{"uid", "path", "size", "percent", "reserve", "retain-handle", "debug"} {
+		if value := flags[name]; value != "" {
+			args = append(args, quote("--"+name+"="+value))
+		}
+	}
+	return cl.Run(ctx, quote(self), strings.Join(args, " "))
 }
 
 func exitAndPrint(response *spec.Response, code int) {

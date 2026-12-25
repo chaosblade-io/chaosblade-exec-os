@@ -18,15 +18,17 @@ package disk
 
 import (
 	"context"
+	"crypto/sha256"
+	"errors"
 	"fmt"
 	"math"
 	"os"
-	"path"
+	osExec "os/exec"
+	"path/filepath"
 	"strconv"
-	"strings"
 	"syscall"
+	"time"
 
-	"github.com/chaosblade-io/chaosblade-exec-os/exec"
 	"github.com/chaosblade-io/chaosblade-exec-os/exec/category"
 	"github.com/chaosblade-io/chaosblade-spec-go/log"
 	"github.com/chaosblade-io/chaosblade-spec-go/spec"
@@ -102,9 +104,7 @@ func (f *FillActionSpec) LongDesc() string {
 	return "Fill the specified directory path. If the path is not directory or does not exist, an error message will be returned."
 }
 
-type FillActionExecutor struct {
-	channel spec.Channel
-}
+type FillActionExecutor struct{}
 
 func (*FillActionExecutor) Name() string {
 	return "fill"
@@ -120,8 +120,13 @@ func (fae *FillActionExecutor) Exec(uid string, ctx context.Context, model *spec
 		log.Errorf(ctx, "`%s`: path is illegal, is not a directory", directory)
 		return spec.ResponseFailWithFlags(spec.ParameterIllegal, "path", directory, "it must be a directory")
 	}
+	// Direct chaos_os callers without --uid retain the original path-based API.
+	// An explicit UID (passed by blade) owns a separate file even in the same directory.
+	if supplied, ok := ctx.Value(spec.Uid).(string); ok {
+		uid = supplied
+	}
 	if _, ok := spec.IsDestroy(ctx); ok {
-		return fae.stop(directory, ctx)
+		return stopFill(directory, uid)
 	} else {
 		retainHandle := model.ActionFlags["retain-handle"] == "true"
 		percent := model.ActionFlags["percent"]
@@ -137,90 +142,76 @@ func (fae *FillActionExecutor) Exec(uid string, ctx context.Context, model *spec
 					log.Errorf(ctx, "`%s`: size is illegal, it must be positive integer", size)
 					return spec.ResponseFailWithFlags(spec.ParameterIllegal, "size", size, "it must be positive integer")
 				}
-				return fae.start(uid, directory, size, percent, reserve, retainHandle, ctx)
+				return startFill(ctx, uid, directory, size, percent, reserve, retainHandle)
 			}
 			_, err := strconv.Atoi(reserve)
 			if err != nil {
 				log.Errorf(ctx, "`%s`: reserve is illegal, it must be positive integer", reserve)
 				return spec.ResponseFailWithFlags(spec.ParameterIllegal, "reserve", reserve, "it must be positive integer")
 			}
-			return fae.start(uid, directory, "", percent, reserve, retainHandle, ctx)
+			return startFill(ctx, uid, directory, "", percent, reserve, retainHandle)
 		}
 		_, err := strconv.Atoi(percent)
 		if err != nil {
 			log.Errorf(ctx, "`%s`: percent is illegal, it must be positive integer", percent)
 			return spec.ResponseFailWithFlags(spec.ParameterIllegal, "percent", percent, "it must be positive integer")
 		}
-		return fae.start(uid, directory, "", percent, "", retainHandle, ctx)
+		return startFill(ctx, uid, directory, "", percent, "", retainHandle)
 	}
 }
 
-func (fae *FillActionExecutor) start(uid, directory, size, percent, reserve string, retainHandle bool, ctx context.Context) *spec.Response {
-	return startFill(ctx, uid, directory, size, percent, reserve, retainHandle, fae.channel)
+func (*FillActionExecutor) SetChannel(_ spec.Channel) {}
+
+const (
+	fillDataFile         = "chaos_filldisk.log.dat"
+	fillMaintainInterval = 2 * time.Second
+	fillMiB              = 1024 * 1024
+	fillWorkerFD         = 3
+	MaintainMode         = "maintain-disk-fill"
+)
+
+func fillFilePath(directory, uid string) string {
+	name := fillDataFile
+	if uid != "" {
+		name += fmt.Sprintf(".%x", sha256.Sum256([]byte(uid)))
+	}
+	return filepath.Join(directory, name)
 }
 
-func (fae *FillActionExecutor) stop(directory string, ctx context.Context) *spec.Response {
-	return stopFill(ctx, directory, fae.channel)
-}
-
-func (fae *FillActionExecutor) SetChannel(channel spec.Channel) {
-	fae.channel = channel
-}
-
-var fillDataFile = "chaos_filldisk.log.dat"
-
-// retainFileHandle by opening the file
-func retainFileHandle(ctx context.Context, cl spec.Channel, fillDiskDirectory string) *spec.Response {
-	// open the temp file to retain file handle
-	dataFilePath := path.Join(fillDiskDirectory, fillDataFile)
-	file, err := os.Open(dataFilePath)
+func startFill(ctx context.Context, uid, directory, size, percent, reserve string, retainHandle bool) *spec.Response {
+	directory, err := filepath.Abs(directory)
 	if err != nil {
-		return spec.ReturnFail(spec.OsCmdExecFailed, fmt.Sprintf("failed to read %s file, %s", dataFilePath, err.Error()))
+		return spec.ReturnFail(spec.OsCmdExecFailed, err.Error())
+	}
+	size, err = calculateFileSize(ctx, directory, size, percent, reserve)
+	if err != nil {
+		return spec.ReturnFail(spec.OsCmdExecFailed, err.Error())
+	}
+	mb, err := strconv.ParseInt(size, 10, 64)
+	if err != nil || mb < 0 || mb > math.MaxInt64/fillMiB {
+		return spec.ResponseFailWithFlags(spec.ParameterInvalid, "size", size, "invalid fill size")
+	}
+	name := fillFilePath(directory, uid)
+	file, err := os.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	if err != nil {
+		return spec.ReturnFail(spec.OsCmdExecFailed, err.Error())
 	}
 	defer file.Close()
-	select {}
-}
 
-const diskFillErrorMessage = "No space left on device"
-
-func startFill(ctx context.Context, uid, directory, size, percent, reserve string, retainHandle bool, cl spec.Channel) *spec.Response {
-
-	if directory == "" {
-		log.Errorf(ctx, "`%s`: directory is nil", directory)
-		return spec.ResponseFailWithFlags(spec.ParameterInvalid, "directory", directory, "directory is nil")
+	pending := mb * fillMiB
+	if pending == 0 || preallocateFill(ctx, file, 0, pending) {
+		pending = 0
 	}
-	if size == "" && percent == "" && reserve == "" {
-		log.Errorf(ctx, "`%s`: less --size or --percent or --reserve flag", directory)
-		return spec.ResponseFailWithFlags(spec.ParameterInvalid, "directory", directory, "less --size or --percent or --reserve flag")
+	if pending == 0 && percent == "" && !retainHandle {
+		return spec.Success()
 	}
-	dataFile := path.Join(directory, fillDataFile)
-	size, err := calculateFileSize(ctx, directory, size, percent, reserve)
-	if err != nil {
-		return spec.ReturnFail(spec.OsCmdExecFailed, fmt.Sprintf("calculate size err, %v", err))
-	}
-	var response *spec.Response
-	// Some normal filesystems (ext4, xfs, btrfs and ocfs2) tack quick works
-	if cl.IsCommandAvailable(ctx, "fallocate") {
-		response = fillDiskByFallocate(ctx, size, dataFile, cl)
-	}
-	if response == nil || !response.Success {
-		// If execute fallocate command failed, use dd command to retry.
-		response = fillDiskByDD(ctx, dataFile, directory, size, cl)
-	}
-	if response.Success {
-		if retainHandle {
-			// start a process to hold the file handle
-			response := retainFileHandle(ctx, cl, directory)
-			if !response.Success {
-				return response
-			}
+	if err := startFillWorker(file, name, percent, pending, retainHandle); err != nil {
+		if fillFileIsCurrent(file, name) {
+			_ = os.Remove(name)
 		}
-		return response
+		return spec.ReturnFail(spec.OsCmdExecFailed, err.Error())
 	}
-	if err = stopFill(ctx, directory, cl); err != nil {
-		log.Warnf(ctx, "failed to stop fill when starting failed, %v, starting err: %s", err, response.Err)
-	}
-	return response
+	return spec.Success()
 }
 
 var getSysStatFunc = func(directory string) *syscall.Statfs_t {
@@ -235,37 +226,25 @@ func calculateFileSize(ctx context.Context, directory, size, percent, reserve st
 		return size, nil
 	}
 	stat := getSysStatFunc(directory)
-	allBytes := stat.Blocks * uint64(stat.Bsize)
-	availableBytes := stat.Bavail * uint64(stat.Bsize)
-	usedBytes := allBytes - availableBytes
+	freeBytes := stat.Bfree * uint64(stat.Bsize)
 
 	if percent != "" {
 		p, err := strconv.Atoi(percent)
 		if err != nil {
 			return "", err
 		}
-		usedPercentage, _ := strconv.ParseFloat(fmt.Sprintf("%.2f", float64(usedBytes)/float64(allBytes)), 64)
-		expectedPercentage, _ := strconv.ParseFloat(fmt.Sprintf("%.2f", float64(p)/100.0), 64)
-		if usedPercentage >= expectedPercentage {
-			return "", fmt.Errorf("the disk has been used %.2f, large than expected", usedPercentage)
+		deficit, err := fillDeficitBytes(stat, p)
+		if err != nil {
+			return "", err
 		}
-		remainderPercentage := expectedPercentage - usedPercentage
-		log.Debugf(ctx, "remainderPercentage: %f", remainderPercentage)
-
-		var expectSize float64
-		if remainderPercentage*float64(allBytes) > float64(availableBytes) {
-			expectSize = math.Floor(float64(availableBytes) / (1024.0 * 1024.0))
-		} else {
-			expectSize = math.Floor(remainderPercentage * float64(allBytes) / (1024.0 * 1024.0))
-		}
-
-		return fmt.Sprintf("%.f", expectSize), nil
+		log.Debugf(ctx, "fill deficit bytes: %d", deficit)
+		return fmt.Sprintf("%.f", math.Floor(float64(deficit)/(1024.0*1024.0))), nil
 	} else {
 		r, err := strconv.ParseFloat(reserve, 64)
 		if err != nil {
 			return "", err
 		}
-		availableMB := float64(availableBytes) / (1024.0 * 1024.0)
+		availableMB := float64(freeBytes) / (1024.0 * 1024.0)
 		if availableMB <= r {
 			return "", fmt.Errorf("the disk has available size %.2f, less than expected", availableMB)
 		}
@@ -274,57 +253,123 @@ func calculateFileSize(ctx context.Context, directory, size, percent, reserve st
 	}
 }
 
-func fillDiskByFallocate(ctx context.Context, size string, dataFile string, cl spec.Channel) *spec.Response {
-	response := cl.Run(ctx, "fallocate", fmt.Sprintf(`-l %sM %s`, size, dataFile))
-	if response.Success {
-		return response
+// Removing the owned file revokes the worker's lease without searching for or killing processes.
+func stopFill(directory, uid string) *spec.Response {
+	err := os.Remove(fillFilePath(directory, uid))
+	if err == nil {
+		return spec.Success()
 	}
-	// Need to judge that the disk is full or not. If the disk is full, return success
-	if strings.Contains(response.Err, diskFillErrorMessage) {
-		return spec.ReturnSuccess(fmt.Sprintf("success because of %s", diskFillErrorMessage))
+	if !errors.Is(err, os.ErrNotExist) {
+		return spec.ReturnFail(spec.OsCmdExecFailed, err.Error())
 	}
-	log.Warnf(ctx, "execute fallocate err, %s", response.Err)
-	return spec.ResponseFailWithFlags(spec.OsCmdExecFailed, "fallocate", response.Err)
-}
-
-func fillDiskByDD(ctx context.Context, dataFile string, directory string, size string, cl spec.Channel) *spec.Response {
-	if !cl.IsCommandAvailable(ctx, "dd") {
-		return spec.ResponseFailWithFlags(spec.CommandDdNotFound)
-	}
-
-	// Because of filling disk slowly using dd, so execute dd with 1b size first to test the command.
-	response := cl.Run(ctx, "dd", fmt.Sprintf(`if=/dev/zero of=%s bs=1b count=1 iflag=fullblock`, dataFile))
-	if !response.Success {
-		return response
-	}
-	return cl.Run(ctx, "nohup",
-		fmt.Sprintf(`dd if=/dev/zero of=%s bs=1M count=%s iflag=fullblock >/dev/null 2>&1 &`, dataFile, size))
-}
-
-// stopFill contains kill the filldisk process and delete the temp file actions
-func stopFill(ctx context.Context, directory string, cl spec.Channel) *spec.Response {
-
-	if directory == "" {
-		log.Errorf(ctx, "`%s`: directory is nil", directory)
-		return spec.ResponseFailWithFlags(spec.ParameterInvalid, "directory", directory, "directory is nil")
-	}
-	// kill dd or fallocate process
-	pids, _ := cl.GetPidsByProcessName(fillDataFile, ctx)
-	if pids != nil && len(pids) >= 0 {
-		resp := cl.Run(ctx, "kill", fmt.Sprintf("-9 %s", strings.Join(pids, " ")))
-		log.Errorf(ctx, "kill fallocate process err: %s", resp.Err)
-	}
-	// kill daemon process
-	//todo
-	//ctx = context.WithValue(ctx, channel.ProcessKey, fillDiskBin)
-	pids, _ = cl.GetPidsByProcessName("disk fill", ctx)
-	if pids != nil && len(pids) >= 0 {
-		resp := cl.Run(ctx, "kill", fmt.Sprintf("-9 %s", strings.Join(pids, " ")))
-		log.Errorf(ctx, "kill disk fill daemon process err: %s", resp.Err)
-	}
-	fileName := path.Join(directory, fillDataFile)
-	if exec.CheckFilepathExists(ctx, cl, fileName) {
-		return cl.Run(ctx, "rm", fmt.Sprintf(`-rf %s`, fileName))
+	if uid != "" {
+		legacy := fillFilePath(directory, "")
+		if _, err := os.Lstat(legacy); err == nil {
+			return spec.ReturnFail(spec.OsCmdExecFailed, fmt.Sprintf("cannot determine the owner of disk fill file %q; stop the experiment with the version that started it", legacy))
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return spec.ReturnFail(spec.OsCmdExecFailed, err.Error())
+		}
 	}
 	return spec.Success()
+}
+
+func fillFileIsCurrent(file *os.File, name string) bool {
+	opened, err := file.Stat()
+	if err != nil || !opened.Mode().IsRegular() {
+		return false
+	}
+	current, err := os.Lstat(name)
+	return err == nil && os.SameFile(opened, current)
+}
+
+func preallocateFill(ctx context.Context, file *os.File, offset, length int64) bool {
+	args := []string{"-o", strconv.FormatInt(offset, 10), "-l", strconv.FormatInt(length, 10), "/proc/self/fd/3"}
+	cmd := osExec.CommandContext(ctx, "fallocate", args...)
+	cmd.ExtraFiles = []*os.File{file}
+	return cmd.Run() == nil
+}
+
+func writeFill(file *os.File, name string, offset, length int64) error {
+	buf := make([]byte, fillMiB)
+	for length > 0 && fillFileIsCurrent(file, name) {
+		n := int64(len(buf))
+		if length < n {
+			n = length
+		}
+		written, err := file.WriteAt(buf[:n], offset)
+		if err != nil {
+			return err
+		}
+		offset += int64(written)
+		length -= int64(written)
+	}
+	return nil
+}
+
+// fillDeficitBytes returns the bytes needed to bring true disk usage up to percent.
+// It uses Bfree (all free blocks, including root-reserved) so reserved space is not
+// miscounted as used, and works in bytes to avoid percentage-rounding headroom.
+func fillDeficitBytes(stat *syscall.Statfs_t, percent int) (int64, error) {
+	total := int64(stat.Blocks) * int64(stat.Bsize)
+	free := int64(stat.Bfree) * int64(stat.Bsize)
+	used := total - free
+	target := total * int64(percent) / 100
+	deficit := target - used
+	if deficit <= 0 {
+		return 0, fmt.Errorf("the disk has been used >= %d%%, no fill needed", percent)
+	}
+	if deficit > free {
+		deficit = free
+	}
+	return deficit, nil
+}
+
+func startFillWorker(file *os.File, name, percent string, pending int64, retain bool) error {
+	self, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	cmd := osExec.Command(self, MaintainMode, name, percent, strconv.FormatInt(pending, 10), strconv.FormatBool(retain))
+	cmd.ExtraFiles = []*os.File{file}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	_ = cmd.Process.Release()
+	return nil
+}
+
+// MaintainFill uses the descriptor inherited from create. It never reopens a pathname,
+// so an old worker cannot write to a replacement file even if the UID is reused.
+func MaintainFill(ctx context.Context, name, percent, pending string, retain bool) {
+	file := os.NewFile(fillWorkerFD, name)
+	defer file.Close()
+	initial, err := strconv.ParseInt(pending, 10, 64)
+	if err != nil || initial < 0 || !fillFileIsCurrent(file, name) {
+		return
+	}
+	if initial > 0 {
+		if err := writeFill(file, name, 0, initial); err != nil && !errors.Is(err, syscall.ENOSPC) {
+			log.Warnf(ctx, "initial disk fill failed: %v", err)
+			return
+		}
+	}
+	p, _ := strconv.Atoi(percent)
+	for (p > 0 || retain) && fillFileIsCurrent(file, name) {
+		var stat syscall.Statfs_t
+		if p > 0 && syscall.Fstatfs(int(file.Fd()), &stat) == nil {
+			if deficit, err := fillDeficitBytes(&stat, p); err == nil && deficit >= fillMiB {
+				info, err := file.Stat()
+				if err != nil {
+					return
+				}
+				if !preallocateFill(ctx, file, info.Size(), deficit) {
+					if err := writeFill(file, name, info.Size(), deficit); err != nil && !errors.Is(err, syscall.ENOSPC) {
+						log.Warnf(ctx, "disk fill top-up failed: %v", err)
+					}
+				}
+			}
+		}
+		time.Sleep(fillMaintainInterval)
+	}
 }

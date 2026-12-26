@@ -294,7 +294,7 @@ func burnMemWithCache(ctx context.Context, memPercent, memReserve, memRate int, 
 			nFilePath := fmt.Sprintf("%s%d", filePath, fileCount)
 			response := cl.Run(ctx, "dd", fmt.Sprintf("if=/dev/zero of=%s bs=1M count=%d", nFilePath, fillMem))
 			if !response.Success {
-				log.Fatalf(ctx, "burn mem with cache err, %v", err)
+				log.Fatalf(ctx, "burn mem with cache err, %v", response.Err)
 			}
 			fileCount++
 		}
